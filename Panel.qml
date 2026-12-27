@@ -464,7 +464,7 @@ Panel {
         Label {
           Layout.fillWidth: true
           text: !row.entry ? ""
-            : row.isVideo ? row.entry.channel + "  ·  " + root.ago(row.entry.published)
+            : row.isVideo ? root.ago(row.entry.published) + "  ·  " + row.entry.channel
             : row.entry.failed ? strings.t("failed")
             : row.entry.latest > 0 ? strings.t("latest").arg(root.ago(row.entry.latest)) : strings.t("latest.none")
           color: row.entry && row.entry.failed ? root.urgent : root.dim
