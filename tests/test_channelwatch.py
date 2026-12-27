@@ -116,6 +116,52 @@ class News(Base):
         self.assertEqual(path.read_text(), "{broken")
 
 
+class Schedule(Base):
+    def due_in(self):
+        state = cw.load()
+        due = cw.view(state)["next_check"]
+        return due and (due - state["last_check"]) // 60
+
+    def test_each_interval_sets_the_next_check(self):
+        cw.add(CID)
+        cw.check(True)
+        self.assertEqual(self.due_in(), 30)
+        for minutes in cw.INTERVALS:
+            cw.run(["every", str(minutes)])
+            self.assertEqual(self.due_in(), minutes)
+
+    def test_other_intervals_are_refused(self):
+        for value in ("1", "-30", "x", ""):
+            with self.assertRaises(SystemExit):
+                cw.run(["every", value])
+
+    def test_nothing_is_due_without_channels(self):
+        self.assertEqual(self.due_in(), 0)
+
+    def test_a_missed_check_is_retried_soon_but_a_gone_channel_is_not(self):
+        cw.add(CID)
+        cw.run(["every", "1440"])
+        self.entries = None
+        cw.check(True)
+        self.assertEqual(self.due_in(), 30)
+        with mock.patch.object(cw, "fetch", side_effect=cw.Failure("not_found")):
+            cw.check(True)
+        self.assertEqual(self.due_in(), 1440)
+
+    def test_the_old_on_off_switch_carries_over(self):
+        os.makedirs(cw.data_dir())
+        path = Path(cw.data_dir()) / "state.json"
+        for auto, every in ((True, 30), (False, 0)):
+            path.write_text(json.dumps({"auto": auto}))
+            self.assertEqual(cw.load()["every"], every)
+
+    def test_the_panel_offers_exactly_the_accepted_intervals(self):
+        strings = json.loads((ROOT / "i18n/en.json").read_text())
+        self.assertIn(str(list(cw.INTERVALS)) + ".map", (ROOT / "Panel.qml").read_text())
+        for minutes in cw.INTERVALS:
+            self.assertIn(f"every.{minutes}", strings)
+
+
 class Resolve(Base):
     def test_accepted_inputs(self):
         page = f'<link rel="canonical" href="https://www.youtube.com/channel/{CID}">'.encode()

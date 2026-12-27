@@ -3,7 +3,7 @@
 
 Every command prints one line of JSON holding the full state the panel shows:
   state | check [--force] | add TEXT | remove ID | shorts ID on|off
-  clear VIDEO_ID... | auto on|off
+  clear VIDEO_ID... | every MINUTES (0 is off)
 """
 import calendar
 import contextlib
@@ -29,6 +29,7 @@ CANONICAL = re.compile(r'<link rel="canonical" href="https://www\.youtube\.com/c
 NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
 
 MIN_CHECK_SECONDS = 10 * 60
+INTERVALS = (0, 30, 60, 120, 360, 720, 1440)  # minutes between automatic checks; 0 is off
 RETRY_DELAYS = (0.5, 1, 2)  # YouTube's feeds often answer 503 once, then work
 MAX_FEED = 2 * 1024 * 1024
 MAX_PAGE = 6 * 1024 * 1024
@@ -57,7 +58,8 @@ def load():
     except ValueError:
         raise Failure("state")  # never overwrite a list we could not read
     state.setdefault("rev", 0)
-    state.setdefault("auto", True)
+    was_on = state.pop("auto", True)  # an on/off switch before there was a choice
+    state.setdefault("every", 30 if was_on else 0)
     state.setdefault("last_check", 0)
     state.setdefault("channels", {})
     return state
@@ -235,6 +237,16 @@ def merge(channel, name, videos):
     channel["videos"] = kept
 
 
+def next_check(state):
+    """When the next automatic check is due, 0 for never."""
+    if not state["every"] or not state["channels"]:
+        return 0
+    # Being offline at the moment of a daily check should not cost a whole day. A
+    # channel that is gone stays gone, so that does not hurry the next check.
+    missed = any(c.get("error") not in (None, "", "not_found") for c in state["channels"].values())
+    return state["last_check"] + 60 * (30 if missed else state["every"])
+
+
 def view(state, error=""):
     channels, videos = [], []
     for cid, c in state["channels"].items():
@@ -248,7 +260,8 @@ def view(state, error=""):
     channels.sort(key=lambda c: (c["name"].casefold(), c["id"]))
     videos.sort(key=lambda v: v["published"], reverse=True)
     videos = [v for i, v in enumerate(videos) if v["new"] or i < SHOW]
-    return {"rev": state["rev"], "auto": state["auto"], "last_check": state["last_check"],
+    return {"rev": state["rev"], "every": state["every"], "last_check": state["last_check"],
+            "next_check": next_check(state),
             "channels": channels, "videos": videos, "error": error}
 
 
@@ -331,9 +344,9 @@ def run(args):
         set_shorts(rest[0], rest[1] == "on")
     elif command == "clear" and rest:
         clear(rest)
-    elif command == "auto" and rest in (["on"], ["off"]):
+    elif command == "every" and len(rest) == 1 and rest[0] in map(str, INTERVALS):
         with edit() as state:
-            state["auto"] = rest[0] == "on"
+            state["every"] = int(rest[0])
     else:
         sys.exit(__doc__)
 

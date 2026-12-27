@@ -24,7 +24,8 @@ Panel {
   property string tab: "videos"
   property var channels: []
   property var videos: []
-  property bool autoCheck: true
+  property int every: 30       // minutes between automatic checks, 0 when off
+  property real nextCheck: 0   // when the next one is due, 0 for never
   property real lastCheck: 0
   property int rev: -1
   property string errorCode: ""
@@ -54,7 +55,8 @@ Panel {
     now = Date.now() / 1000
     channels = doc.channels
     videos = doc.videos
-    autoCheck = doc.auto
+    every = doc.every
+    nextCheck = doc.next_check
     lastCheck = doc.last_check
     cursorIndex = Math.max(0, Math.min(cursorIndex, rows.length - 1))
     return !doc.error
@@ -163,13 +165,14 @@ Panel {
     }
   }
 
-  // Runs only while there is something to watch and automatic checks are on.
+  // Compares the clock each minute rather than sleeping for the whole interval, which
+  // would stand still during suspend and start over whenever the shell restarts.
   Timer {
-    interval: 30 * 60 * 1000
+    interval: 60 * 1000
     repeat: true
-    running: root.autoCheck && root.channels.length > 0
+    running: root.nextCheck > 0
     triggeredOnStart: true
-    onTriggered: root.check(false)
+    onTriggered: if (Date.now() / 1000 >= root.nextCheck) root.check(false)
   }
 
   // --- bar button ------------------------------------------------------------
@@ -222,7 +225,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: addField.activeFocus
+      blocked: addField.activeFocus || everyDropdown.popupOpen
       onMoveRequested: function(dx, dy) { if (dy !== 0) root.moveCursor(dy) }
       onActivateRequested: if (root.cursorActive) root.openRow(root.rows[root.cursorIndex])
       onCloseRequested: root.close()
@@ -235,6 +238,7 @@ Panel {
         var row = root.cursorActive ? root.rows[root.cursorIndex] : null
         if (t === "r") root.check(true)
         else if (t === "/") { root.setTab("channels"); Qt.callLater(function() { addField.forceActiveFocus() }) }
+        else if (t === "i") { root.setTab("channels"); Qt.callLater(everyDropdown.open) }
         else if (t === "M") root.clearIds(root.unseenIds)
         else if (t === "m" && root.tab === "videos" && row && row.new) root.clearIds([row.id])
         else if (t === "s" && root.tab === "channels" && row) root.enqueue(["shorts", row.id, row.shorts ? "off" : "on"])
@@ -323,6 +327,33 @@ Panel {
           }
         }
 
+        RowLayout {
+          visible: root.tab === "channels"
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+
+          Label {
+            Layout.fillWidth: true
+            text: strings.t("every")
+            color: root.dim
+          }
+          Dropdown {
+            id: everyDropdown
+            Layout.preferredWidth: Style.space(210)
+            showLabel: false
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            options: [0, 30, 60, 120, 360, 720, 1440].map(function(m) { return { value: String(m), label: strings.t("every." + m) } })
+            value: String(root.every)
+            onChanged: function(picked) {
+              root.every = Number(picked)
+              value = Qt.binding(function() { return String(root.every) })  // picking replaced it
+              root.enqueue(["every", picked])
+            }
+            onPopupOpenChanged: if (!popupOpen) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+          }
+        }
+
         Label {
           visible: root.errorCode !== ""
           Layout.fillWidth: true
@@ -359,23 +390,13 @@ Panel {
           }
         }
 
-        RowLayout {
+        Label {
           Layout.fillWidth: true
-          spacing: Style.space(8)
-
-          Label {
-            Layout.fillWidth: true
-            text: root.cursorActive ? strings.t("hint." + root.tab)
-              : checkProc.running ? strings.t("checking")
-              : root.lastCheck > 0 ? strings.t("checked").arg(root.ago(root.lastCheck)) : strings.t("checked.never")
-            color: root.dim
-            font.pixelSize: Style.font.caption
-          }
-          SmallButton {
-            visible: root.tab === "channels"
-            text: strings.t(root.autoCheck ? "auto.on" : "auto.off")
-            onClicked: root.enqueue(["auto", root.autoCheck ? "off" : "on"])
-          }
+          text: root.cursorActive ? strings.t("hint." + root.tab)
+            : checkProc.running ? strings.t("checking")
+            : root.lastCheck > 0 ? strings.t("checked").arg(root.ago(root.lastCheck)) : strings.t("checked.never")
+          color: root.dim
+          font.pixelSize: Style.font.caption
         }
       }
     }
