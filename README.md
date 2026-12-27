@@ -4,6 +4,21 @@ An Omarchy bar widget for the few YouTube channels you never want to miss. A bad
 new videos; click the icon to see them, click a video to open it in the default browser,
 and clear it when you are done. Nothing is cleared automatically.
 
+![The Channel Watch panel listing new videos](preview.png)
+
+## Install
+
+    omarchy plugin add https://github.com/Hesp002/omarchy-channelwatch.git --enable
+
+This needs Omarchy 4 or later with its Quickshell bar, plus Python 3 (standard library only).
+Omarchy asks you to confirm, then where on the bar to put it. To move it later:
+
+    omarchy bar move tech.hespe.channelwatch --section right
+
+Update with `omarchy plugin update tech.hespe.channelwatch`, then `omarchy restart shell`.
+
+## Use
+
 - **Add a channel:** Channels tab, then paste an `@handle`, channel link or video link.
 - **What counts as new:** videos published after you added the channel. Shorts are off by
   default and can be turned on per channel.
@@ -18,10 +33,12 @@ www.youtube.com; "Auto-check" in the Channels tab turns that off. Opening the pa
 checks if the last check is over 10 minutes old. Adding a channel by name loads its
 YouTube page once, and thumbnails come from i.ytimg.com.
 
-## Files
+## Uninstall
 
-Everything is stored in `~/.local/share/channelwatch/`. To uninstall, run
-`omarchy plugin remove tech.hespe.channelwatch` and delete that folder.
+    omarchy plugin remove tech.hespe.channelwatch
+
+Your channel list is stored in `~/.local/share/channelwatch/`; delete that folder too if
+you don't want to keep it.
 
 ## Tests
 
