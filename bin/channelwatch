@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Backend for the Channel Watch plugin. Standard library only, no API key.
+
+Every command prints one line of JSON holding the full state the panel shows:
+  state | check [--force] | add TEXT | remove ID | shorts ID on|off
+  clear VIDEO_ID... | auto on|off
+"""
+import calendar
+import contextlib
+import fcntl
+import http.client
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+CHANNEL_ID = re.compile(r"UC[A-Za-z0-9_-]{22}")
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+HANDLE = re.compile(r"[^\s/?#&@<>\"']{1,60}")
+PAGE_PATH = re.compile(r"/(?:@[^/]+|c/[^/]+|user/[^/]+)")
+CANONICAL = re.compile(r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{22})"')
+NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+
+MIN_CHECK_SECONDS = 10 * 60
+RETRY_DELAYS = (0.5, 1, 2)  # YouTube's feeds often answer 503 once, then work
+MAX_FEED = 2 * 1024 * 1024
+MAX_PAGE = 6 * 1024 * 1024
+MAX_CHANNELS = 200
+KEEP = 30        # stored per channel, separately for Shorts and other videos
+SHOW = 60        # cleared videos listed in the panel
+
+
+class Failure(Exception):
+    """Carries an error code; the panel holds the wording."""
+
+
+def data_dir():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "channelwatch")
+
+
+# --- state file ---------------------------------------------------------------
+
+def load():
+    try:
+        with open(os.path.join(data_dir(), "state.json"), encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        state = {}
+    except ValueError:
+        raise Failure("state")  # never overwrite a list we could not read
+    state.setdefault("rev", 0)
+    state.setdefault("auto", True)
+    state.setdefault("last_check", 0)
+    state.setdefault("channels", {})
+    return state
+
+
+@contextlib.contextmanager
+def edit():
+    """Load, change and atomically save the state under a lock."""
+    os.makedirs(data_dir(), exist_ok=True)
+    with open(os.path.join(data_dir(), "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load()
+        yield state
+        state["rev"] += 1
+        fd, tmp = tempfile.mkstemp(dir=data_dir(), prefix="state.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, os.path.join(data_dir(), "state.json"))
+        except BaseException:
+            os.unlink(tmp)
+            raise
+
+
+# --- network ------------------------------------------------------------------
+
+class YouTubeOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urllib.parse.urlsplit(newurl)
+        if parts.scheme != "https" or not youtube_host(parts.hostname):
+            raise Failure("network")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def youtube_host(host):
+    return host == "youtube.com" or (host or "").endswith(".youtube.com")
+
+
+def fetch(url, limit):
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0", "Accept-Language": "en",
+        "Cookie": "SOCS=CAI",  # skips the EU consent page, declining optional cookies
+    })
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urllib.request.build_opener(YouTubeOnly).open(request, timeout=10) as reply:
+                body = reply.read(limit + 1)
+            break
+        except urllib.error.HTTPError as e:
+            error = Failure("not_found" if e.code in (400, 404) else "network")
+            passing = e.code >= 500
+        except (OSError, http.client.HTTPException):
+            error, passing = Failure("network"), True
+        except ValueError:
+            raise Failure("network")
+        if not passing or delay is None:
+            raise error
+        time.sleep(delay)
+    if len(body) > limit:
+        raise Failure("network")
+    return body
+
+
+def clean(text, limit):
+    text = "".join(c if c.isprintable() else " " for c in str(text or ""))
+    return " ".join(text.split())[:limit]
+
+
+def parse_feed(body):
+    """(channel name, [video]) from a YouTube Atom feed."""
+    if b"<!DOCTYPE" in body or b"<!ENTITY" in body:
+        raise Failure("feed")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        raise Failure("feed")
+    videos = []
+    for entry in root.findall("a:entry", NS)[:50]:
+        vid = entry.findtext("yt:videoId", "", NS)
+        try:
+            published = calendar.timegm(time.strptime(entry.findtext("a:published", "", NS)[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            continue
+        if not VIDEO_ID.fullmatch(vid):
+            continue
+        link = entry.find("a:link", NS)
+        videos.append({
+            "id": vid,
+            "title": clean(entry.findtext("a:title", "", NS), 200) or vid,
+            "published": published,
+            "short": link is not None and "/shorts/" in link.get("href", ""),
+        })
+    return clean(root.findtext("a:author/a:name", "", NS), 100), videos
+
+
+def fetch_channel(cid):
+    base = "https://www.youtube.com/feeds/videos.xml?"
+    name, videos = parse_feed(fetch(base + "channel_id=" + cid, MAX_FEED))
+    if any(v["short"] for v in videos):
+        # The feed holds only 15 entries, so Shorts can crowd out real videos. This
+        # playlist lists regular videos only; it is undocumented, so just a bonus.
+        try:
+            known = {v["id"] for v in videos}
+            extra = parse_feed(fetch(base + "playlist_id=UULF" + cid[2:], MAX_FEED))[1]
+            videos += [v for v in extra if v["id"] not in known]
+        except Failure:
+            pass
+    return name, videos
+
+
+def resolve(text):
+    """Channel id from a handle, channel link, channel id or video link."""
+    text = text.strip()
+    if CHANNEL_ID.fullmatch(text):
+        return text
+    if re.match(r"(https?://)?([\w-]+\.)*(youtube\.com|youtu\.be)/", text, re.I):
+        parts = urllib.parse.urlsplit(text if "://" in text else "https://" + text)
+        host, path = (parts.hostname or "").lower(), urllib.parse.unquote(parts.path)
+        direct = re.match(r"/channel/(" + CHANNEL_ID.pattern + r")(?:/|$)", path)
+        if direct:
+            return direct.group(1)
+        video = ""
+        if host == "youtu.be":
+            video = path[1:].split("/")[0]
+        elif path == "/watch":
+            video = urllib.parse.parse_qs(parts.query).get("v", [""])[0]
+        elif re.match(r"/(shorts|live)/", path):
+            video = path.split("/")[2]
+        if video:
+            if not VIDEO_ID.fullmatch(video):
+                raise Failure("invalid")
+            watch = urllib.parse.quote("https://www.youtube.com/watch?v=" + video, safe="")
+            try:
+                author = json.loads(fetch("https://www.youtube.com/oembed?format=json&url=" + watch, MAX_FEED))["author_url"]
+                path = urllib.parse.unquote(urllib.parse.urlsplit(author).path)
+            except (ValueError, KeyError, TypeError):
+                raise Failure("not_found")
+            direct = re.match(r"/channel/(" + CHANNEL_ID.pattern + r")$", path)
+            if direct:
+                return direct.group(1)
+        page = PAGE_PATH.match(path)
+        if not page:
+            raise Failure("invalid")
+        path = page.group(0)
+    else:
+        handle = text[1:] if text.startswith("@") else text
+        if not HANDLE.fullmatch(handle):
+            raise Failure("invalid")
+        path = "/@" + handle
+    page = fetch("https://www.youtube.com" + urllib.parse.quote(path, safe="/@"), MAX_PAGE)
+    found = CANONICAL.search(page.decode("utf-8", "replace"))
+    if not found:
+        raise Failure("not_found")
+    return found.group(1)
+
+
+# --- rules --------------------------------------------------------------------
+
+def merge(channel, name, videos):
+    """Fold a fetched feed in. A video is news once, if published after the channel was added."""
+    if name:
+        channel["name"] = name
+    channel["error"] = ""
+    stored = {v["id"]: v for v in channel["videos"]}
+    for v in videos:
+        old = stored.get(v["id"])
+        wanted = channel["shorts"] or not v["short"]
+        v["new"] = old["new"] if old else wanted and v["published"] > channel["added"]
+        stored[v["id"]] = v
+    kept, counts = [], {True: 0, False: 0}
+    for v in sorted(stored.values(), key=lambda v: v["published"], reverse=True):
+        counts[v["short"]] += 1
+        if v["new"] or counts[v["short"]] <= KEEP:
+            kept.append(v)
+    channel["videos"] = kept
+
+
+def view(state, error=""):
+    channels, videos = [], []
+    for cid, c in state["channels"].items():
+        shown = [v for v in c["videos"] if c["shorts"] or not v["short"]]
+        channels.append({
+            "id": cid, "name": c["name"], "shorts": c["shorts"], "failed": bool(c.get("error")),
+            "latest": shown[0]["published"] if shown else 0,
+            "unseen": sum(v["new"] for v in shown),
+        })
+        videos += [{**v, "channel": c["name"]} for v in shown]
+    channels.sort(key=lambda c: (c["name"].casefold(), c["id"]))
+    videos.sort(key=lambda v: v["published"], reverse=True)
+    videos = [v for i, v in enumerate(videos) if v["new"] or i < SHOW]
+    return {"rev": state["rev"], "auto": state["auto"], "last_check": state["last_check"],
+            "channels": channels, "videos": videos, "error": error}
+
+
+# --- commands -----------------------------------------------------------------
+
+def check(force):
+    state = load()
+    age = time.time() - state["last_check"]
+    if not state["channels"] or (not force and 0 <= age < MIN_CHECK_SECONDS):
+        return
+
+    def one(cid):
+        try:
+            return cid, fetch_channel(cid), ""
+        except Failure as e:
+            return cid, None, str(e)
+
+    # Fetch without the lock, so clearing stays instant during a slow check.
+    with ThreadPoolExecutor(6) as pool:
+        fetched = list(pool.map(one, list(state["channels"])))
+    with edit() as state:
+        for cid, result, error in fetched:
+            channel = state["channels"].get(cid)
+            if not channel:
+                continue  # removed meanwhile
+            if result:
+                merge(channel, *result)
+            else:
+                channel["error"] = error
+        state["last_check"] = int(time.time())
+
+
+def add(text):
+    cid = resolve(text)
+    if cid in load()["channels"]:
+        raise Failure("exists")
+    added = int(time.time())
+    name, videos = fetch_channel(cid)
+    with edit() as state:
+        if cid in state["channels"]:
+            return
+        if len(state["channels"]) >= MAX_CHANNELS:
+            raise Failure("full")
+        channel = {"name": name or cid, "added": added, "shorts": False, "error": "", "videos": []}
+        merge(channel, name, videos)
+        state["channels"][cid] = channel
+
+
+def set_shorts(cid, on):
+    with edit() as state:
+        channel = state["channels"].get(cid)
+        if channel:
+            channel["shorts"] = on
+            for v in channel["videos"]:
+                if v["short"]:
+                    v["new"] = False  # only Shorts from now on count as news
+
+
+def clear(ids):
+    ids = set(ids)
+    with edit() as state:
+        for channel in state["channels"].values():
+            for v in channel["videos"]:
+                if v["id"] in ids:
+                    v["new"] = False
+
+
+def run(args):
+    command, rest = (args[0] if args else ""), args[1:]
+    if command == "state" and not rest:
+        return
+    if command == "check" and rest in ([], ["--force"]):
+        check(bool(rest))
+    elif command == "add" and len(rest) == 1:
+        add(rest[0])
+    elif command == "remove" and len(rest) == 1:
+        with edit() as state:
+            state["channels"].pop(rest[0], None)
+    elif command == "shorts" and len(rest) == 2 and rest[1] in ("on", "off"):
+        set_shorts(rest[0], rest[1] == "on")
+    elif command == "clear" and rest:
+        clear(rest)
+    elif command == "auto" and rest in (["on"], ["off"]):
+        with edit() as state:
+            state["auto"] = rest[0] == "on"
+    else:
+        sys.exit(__doc__)
+
+
+def main():
+    error = ""
+    try:
+        run(sys.argv[1:])
+    except Failure as e:
+        error = str(e)
+    try:
+        print(json.dumps(view(load(), error)))
+    except Failure as e:
+        print(json.dumps({"error": str(e)}))
+
+
+if __name__ == "__main__":
+    main()

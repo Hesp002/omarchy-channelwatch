@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "tech.hespe.channelwatch",
+  "name": "Channel Watch",
+  "version": "0.1.0",
+  "author": "Kyle Hespe",
+  "license": "MIT",
+  "description": "Tells you in the bar when a YouTube channel on your must-watch list publishes a new video.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Channel Watch",
+    "description": "New-video notifications for a short list of YouTube channels.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {},
+    "schema": []
+  }
+}
